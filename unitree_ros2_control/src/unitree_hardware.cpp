@@ -38,6 +38,11 @@ CallbackReturn UnitreeHardware::on_init(const hardware_interface::HardwareCompon
         joints_[i].prev_command.effort = joints_[i].ator_command.effort;
     }
 
+    for (uint i = 0; i < info_.joints.size(); i++) {
+        joints_[i].kp = std::stod(info_.joints[i].parameters.at("pos_gain"));
+        joints_[i].kd = std::stod(info_.joints[i].parameters.at("vel_gain"));
+    }
+
     auto transmission_loader = transmission_interface::SimpleTransmissionLoader();
 
     // Initialize Transmission & JointLimits
@@ -179,6 +184,9 @@ std::vector<hardware_interface::CommandInterface> UnitreeHardware::export_comman
             hardware_interface::CommandInterface(info_.joints[i].name, hardware_interface::HW_IF_VELOCITY, &joints_[i].joint_command.velocity));
         command_interfaces.emplace_back(
             hardware_interface::CommandInterface(info_.joints[i].name, hardware_interface::HW_IF_EFFORT, &joints_[i].joint_command.effort));
+        command_interfaces.emplace_back(hardware_interface::CommandInterface(info_.joints[i].name, "kp", &joints_[i].kp));
+        command_interfaces.emplace_back(hardware_interface::CommandInterface(info_.joints[i].name, "kd", &joints_[i].kd));
+        command_interfaces.emplace_back(hardware_interface::CommandInterface(info_.joints[i].name, "effort2", &joints_[i].effort2));
     }
 
     return command_interfaces;
@@ -224,7 +232,8 @@ return_type UnitreeHardware::read(const rclcpp::Time &time [[maybe_unused]], con
     for (size_t i = 0; i < joints_.size(); i++) {
         double pos, vel, eff;
         if (!ators_[i].read(pos, vel, eff)) {
-            RCLCPP_ERROR(rclcpp::get_logger(HW_NAME), "Failed to read status: %s", ators_[i].get_log().c_str());
+            RCLCPP_ERROR(rclcpp::get_logger(HW_NAME), "Failed to read status of '%s' (motor id %d): %s", info_.joints[i].name.c_str(),
+                         ators_[i].get_id(), ators_[i].get_log().c_str());
             return return_type::ERROR;
         }
         const double reduction = std::static_pointer_cast<transmission_interface::SimpleTransmission>(transmissions_[i])->get_actuator_reduction();
@@ -246,6 +255,15 @@ return_type UnitreeHardware::write(const rclcpp::Time &time [[maybe_unused]], co
         transmission->joint_to_actuator();
     }
 
+    // Add the second effort command (joint_to_actuator rewrote ator_command.effort above)
+    for (size_t i = 0; i < joints_.size(); i++) {
+        if (std::isfinite(joints_[i].effort2)) {
+            const double reduction =
+                std::static_pointer_cast<transmission_interface::SimpleTransmission>(transmissions_[i])->get_actuator_reduction();
+            joints_[i].ator_command.effort += joints_[i].effort2 / reduction;
+        }
+    }
+
     if (use_dummy_) {
         for (auto &joint : joints_) {
             joint.prev_command.position = joint.ator_command.position;
@@ -254,9 +272,19 @@ return_type UnitreeHardware::write(const rclcpp::Time &time [[maybe_unused]], co
         return return_type::OK;
     }
 
+    // Live gains from the kp/kd command interfaces
+    for (size_t i = 0; i < joints_.size(); i++) {
+        if (std::isfinite(joints_[i].kp) && std::isfinite(joints_[i].kd) && joints_[i].kp >= 0. && joints_[i].kd >= 0.) {
+            ators_[i].set_gains(joints_[i].kp, joints_[i].kd);
+        }
+    }
+
     // Actuator
-    // Position control
-    if (std::any_of(joints_.cbegin(), joints_.cend(), [](auto j) { return j.ator_command.position != j.prev_command.position; })) {
+    // Position control, with the effort command as feedforward. An effort change
+    // alone stays in position control so the PD hold is not dropped.
+    if (std::any_of(joints_.cbegin(), joints_.cend(), [](auto j) { return j.ator_command.position != j.prev_command.position; }) ||
+        (last_control_mode_ == ControlMode::Position &&
+         std::any_of(joints_.cbegin(), joints_.cend(), [](auto j) { return j.ator_command.effort != j.prev_command.effort; }))) {
         last_control_mode_ = ControlMode::Position;
         return set_joint_positions();
     }
@@ -321,7 +349,10 @@ return_type UnitreeHardware::reset_command() {
 return_type UnitreeHardware::set_joint_positions() {
     for (size_t i = 0; i < joints_.size(); i++) {
         joints_[i].prev_command.position = joints_[i].ator_command.position;
-        if (!ators_[i].set_position(joints_[i].ator_command.position)) {
+        joints_[i].prev_command.effort = joints_[i].ator_command.effort;
+        if (!ators_[i].set_position(joints_[i].ator_command.position, joints_[i].ator_command.effort)) {
+            RCLCPP_ERROR(rclcpp::get_logger(HW_NAME), "Failed to send position to '%s' (motor id %d)", info_.joints[i].name.c_str(),
+                         ators_[i].get_id());
             return return_type::ERROR;
         }
     }
@@ -332,6 +363,8 @@ return_type UnitreeHardware::set_joint_velocities() {
     for (size_t i = 0; i < joints_.size(); i++) {
         joints_[i].prev_command.velocity = joints_[i].ator_command.velocity;
         if (!ators_[i].set_velocity(joints_[i].ator_command.velocity)) {
+            RCLCPP_ERROR(rclcpp::get_logger(HW_NAME), "Failed to send velocity to '%s' (motor id %d)", info_.joints[i].name.c_str(),
+                         ators_[i].get_id());
             return return_type::ERROR;
         }
     }
@@ -342,6 +375,8 @@ return_type UnitreeHardware::set_joint_efforts() {
     for (size_t i = 0; i < joints_.size(); i++) {
         joints_[i].prev_command.effort = joints_[i].ator_command.effort;
         if (!ators_[i].set_effort(joints_[i].ator_command.effort)) {
+            RCLCPP_ERROR(rclcpp::get_logger(HW_NAME), "Failed to send effort to '%s' (motor id %d)", info_.joints[i].name.c_str(),
+                         ators_[i].get_id());
             return return_type::ERROR;
         }
     }

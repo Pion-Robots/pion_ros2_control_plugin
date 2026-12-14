@@ -34,6 +34,10 @@ struct Joint {
     JointValue joint_command{};
     JointValue ator_command{};
     JointValue prev_command{};
+    double kp{0.0};
+    double kd{0.0};
+    // Second effort feedforward, added to joint_command.effort
+    double effort2{0.0};
 };
 
 enum class ControlMode { First, Position, Velocity, Effort };
