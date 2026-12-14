@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <ctime>
 #include <exception>
 #include <memory>
@@ -45,6 +46,27 @@ bool stob(std::string s) {
     }
 
     return result;
+}
+
+// Names the fault bits (16-21) of a feedback frame id, per the Cybergear/RobStride manual.
+std::string describeFeedbackFault(const uint32_t id) {
+    static const char* const names[] = {"undervoltage",           "overcurrent/driver fault", "overtemperature",
+                                        "magnetic encoder fault", "HALL encoder/stall fault", "not calibrated"};
+    std::string text;
+    for (int bit = 0; bit < 6; ++bit) {
+        if (id & (1u << (16 + bit))) {
+            text += text.empty() ? names[bit] : std::string(", ") + names[bit];
+        }
+    }
+    return text;
+}
+
+std::string toHex(const cybergear_driver_core::CanData& data) {
+    char buffer[3 * std::tuple_size<cybergear_driver_core::CanData>::value + 1] = {};
+    for (size_t i = 0; i < data.size(); ++i) {
+        std::snprintf(buffer + 3 * i, 4, "%02x ", data[i]);
+    }
+    return buffer;
 }
 
 CallbackReturn CybergearActuator::on_configure(const rclcpp_lifecycle::State& /*previous_state*/) {
@@ -230,8 +252,8 @@ CallbackReturn CybergearActuator::on_init(const hardware_interface::HardwareComp
             mode_mask |= 0x2;
         } else if (command_interface.name == hardware_interface::HW_IF_CURRENT) {
             mode_mask |= 0x1;
-        } else if (command_interface.name == "kp" || command_interface.name == "kd") {
-            // gain tuning interfaces, not related to control mode
+        } else if (command_interface.name == "kp" || command_interface.name == "kd" || command_interface.name == "effort2") {
+            // gain tuning and extra feedforward interfaces, not related to control mode
             continue;
         } else {
             RCLCPP_FATAL(get_logger(),
@@ -267,10 +289,11 @@ CallbackReturn CybergearActuator::on_init(const hardware_interface::HardwareComp
     RCLCPP_INFO(get_logger(), "Using '%s' in mode '%d'", joint.name.c_str(), active_interface_);
 
     joint_states_.assign(4, std::numeric_limits<double>::quiet_NaN());
-    joint_commands_.assign(6, std::numeric_limits<double>::quiet_NaN());
+    joint_commands_.assign(7, std::numeric_limits<double>::quiet_NaN());
     last_joint_commands_ = joint_commands_;
 
-    rtb_feedback_ = realtime_tools::RealtimeBuffer<Feedback>({cybergear_driver_core::CanData(), false, false, get_clock()->now()});
+    rtb_feedback_ = realtime_tools::RealtimeBuffer<Feedback>({cybergear_driver_core::CanData(), false, false, false, get_clock()->now()});
+    last_enable_stamp_ = get_clock()->now();
 
     is_initialized_.store(true, std::memory_order_release);
     return CallbackReturn::SUCCESS;
@@ -304,6 +327,7 @@ std::vector<CommandInterface> CybergearActuator::export_command_interfaces() {
         hardware_interface::CommandInterface(info_.joints[0].name, hardware_interface::HW_IF_CURRENT, &joint_commands_[HIF_CURRENT]));
     command_interfaces.emplace_back(hardware_interface::CommandInterface(info_.joints[0].name, "kp", &joint_commands_[HIF_KP]));
     command_interfaces.emplace_back(hardware_interface::CommandInterface(info_.joints[0].name, "kd", &joint_commands_[HIF_KD]));
+    command_interfaces.emplace_back(hardware_interface::CommandInterface(info_.joints[0].name, "effort2", &joint_commands_[HIF_EFFORT2]));
 
     return command_interfaces;
 }
@@ -414,25 +438,36 @@ hardware_interface::return_type CybergearActuator::perform_command_mode_switch(c
         }
     }
 
+    uint8_t new_command_mode;
     switch (mode_mask) {
         case 0xE:
-            switchCommandInterface(cybergear_driver_core::run_modes::OPERATION);
-            return hardware_interface::return_type::OK;
+            new_command_mode = cybergear_driver_core::run_modes::OPERATION;
+            break;
         case 0x1:
-            switchCommandInterface(cybergear_driver_core::run_modes::CURRENT);
-            return hardware_interface::return_type::OK;
+            new_command_mode = cybergear_driver_core::run_modes::CURRENT;
+            break;
         case 0x4:
-            switchCommandInterface(cybergear_driver_core::run_modes::SPEED);
-            return hardware_interface::return_type::OK;
+            new_command_mode = cybergear_driver_core::run_modes::SPEED;
+            break;
         case 0x8:
-            switchCommandInterface(cybergear_driver_core::run_modes::POSITION);
-            return hardware_interface::return_type::OK;
+            new_command_mode = cybergear_driver_core::run_modes::POSITION;
+            break;
         case 0:
-            switchCommandInterface(MOTOR_DISABLED);
-            return hardware_interface::return_type::OK;
+            new_command_mode = MOTOR_DISABLED;
+            break;
         default:
             return hardware_interface::return_type::ERROR;
     }
+
+    // Switching only kp/kd/effort2 controllers leaves the run mode unchanged.
+    // switchCommandInterface() would still send a torque reset, dropping the
+    // motor's torque until the not-enabled watchdog in write() re-enables it
+    // (~0.5 s), so skip it.
+    if (new_command_mode == command_mode_) {
+        return hardware_interface::return_type::OK;
+    }
+    switchCommandInterface(new_command_mode);
+    return hardware_interface::return_type::OK;
 }
 
 return_type CybergearActuator::read(const rclcpp::Time& /*time*/, const rclcpp::Duration& /*period*/) {
@@ -463,6 +498,22 @@ return_type CybergearActuator::read(const rclcpp::Time& /*time*/, const rclcpp::
 }
 
 return_type CybergearActuator::write(const rclcpp::Time& /*time*/, const rclcpp::Duration& /*period*/) {
+    // The enable sequence is fire-and-forget, and a motor that misses it (e.g. stale frames flushed onto
+    // the bus while it boots) keeps answering commands from reset mode without applying torque. Fresh
+    // feedback says whether it is running, so re-send the sequence until it is.
+    if (command_mode_ != MOTOR_DISABLED) {
+        const auto feedback = rtb_feedback_.readFromRT();
+        const auto now = get_clock()->now();
+        if (!feedback->running && feedback->stamp - last_enable_stamp_ > rclcpp::Duration(100ms) &&
+            now - last_enable_stamp_ > rclcpp::Duration(500ms)) {
+            RCLCPP_WARN(get_logger(), "Motor %d reports it is not torque-enabled (feedback id mode bits), re-sending enable", params_.device_id);
+            switchCommandInterface(command_mode_);
+            // force the current command out again once the motor is enabled
+            last_joint_commands_.assign(last_joint_commands_.size(), std::numeric_limits<double>::quiet_NaN());
+            return return_type::OK;
+        }
+    }
+
     switch (command_mode_) {
         case MOTOR_DISABLED:
             return return_type::OK;
@@ -473,6 +524,7 @@ return_type CybergearActuator::write(const rclcpp::Time& /*time*/, const rclcpp:
             // Default velocity and effort to 0.0 if not commanded
             if (std::isnan(joint_commands_[HIF_VELOCITY])) joint_commands_[HIF_VELOCITY] = 0.0;
             if (std::isnan(joint_commands_[HIF_EFFORT])) joint_commands_[HIF_EFFORT] = 0.0;
+            if (std::isnan(joint_commands_[HIF_EFFORT2])) joint_commands_[HIF_EFFORT2] = 0.0;
             break;
         case cybergear_driver_core::run_modes::CURRENT:
             if (std::isnan(joint_commands_[HIF_CURRENT])) {
@@ -496,7 +548,8 @@ return_type CybergearActuator::write(const rclcpp::Time& /*time*/, const rclcpp:
     const auto unchanged = [this](uint8_t idx) { return last_joint_commands_[idx] == joint_commands_[idx]; };
     switch (command_mode_) {
         case cybergear_driver_core::run_modes::OPERATION:
-            if (unchanged(HIF_POSITION) && unchanged(HIF_VELOCITY) && unchanged(HIF_EFFORT) && unchanged(HIF_KP) && unchanged(HIF_KD)) {
+            if (unchanged(HIF_POSITION) && unchanged(HIF_VELOCITY) && unchanged(HIF_EFFORT) && unchanged(HIF_EFFORT2) && unchanged(HIF_KP) &&
+                unchanged(HIF_KD)) {
                 return return_type::OK;
             }
             break;
@@ -517,7 +570,7 @@ return_type CybergearActuator::write(const rclcpp::Time& /*time*/, const rclcpp:
         case cybergear_driver_core::run_modes::OPERATION:
             param.position = joint_commands_[HIF_POSITION];
             param.velocity = joint_commands_[HIF_VELOCITY];
-            param.effort = joint_commands_[HIF_EFFORT];
+            param.effort = joint_commands_[HIF_EFFORT] + joint_commands_[HIF_EFFORT2];
             param.kp = joint_commands_[HIF_KP];
             param.kd = joint_commands_[HIF_KD];
             // RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 1000,
@@ -577,16 +630,17 @@ void CybergearActuator::receive() {
 
         // Detect fault state
         if (frame_id.isFault(id)) {
-            RCLCPP_ERROR(get_logger(), "Detect fault state from cybergear");
+            RCLCPP_ERROR(get_logger(), "Detect fault state from cybergear: fault frame id 0x%08x, data %s", id, toHex(feedback.data).c_str());
             feedback.fault = true;
             rtb_feedback_.writeFromNonRT(feedback);
         }
 
         if (frame_id.isFeedback(id)) {
             if (frame_id.hasError(id)) {
-                RCLCPP_ERROR(get_logger(), "Detect fault state from cybergear");
+                RCLCPP_ERROR(get_logger(), "Detect fault state from cybergear: %s (feedback id 0x%08x)", describeFeedbackFault(id).c_str(), id);
                 feedback.error = true;
             }
+            feedback.running = frame_id.isRunningMode(id);
 
             rtb_feedback_.writeFromNonRT(feedback);
         }
@@ -612,7 +666,8 @@ return_type CybergearActuator::send(const cybergear_driver_core::CanFrame& msg) 
 // TODO: Evaluate if successful
 return_type CybergearActuator::switchCommandInterface(uint8_t new_command_mode) {
     RCLCPP_DEBUG(get_logger(), "Send reset torque id");
-    cybergear_driver_core::CanFrame frame;
+    // zeroed payload: the reset frame's data[0] = 1 means "clear fault", don't send stack garbage
+    cybergear_driver_core::CanFrame frame{};
     frame.id = packet_->frameId().getResetTorqueId();
     send(frame);
 
@@ -658,7 +713,9 @@ return_type CybergearActuator::switchCommandInterface(uint8_t new_command_mode) 
 
         RCLCPP_DEBUG(get_logger(), "Send enable torque");
         frame.id = packet_->frameId().getEnableTorqueId();
+        frame.data.fill(0);
         send(frame);
+        last_enable_stamp_ = get_clock()->now();
     }
 
     command_mode_ = new_command_mode;
@@ -666,7 +723,7 @@ return_type CybergearActuator::switchCommandInterface(uint8_t new_command_mode) 
 }
 
 void CybergearActuator::requestFeedback() {
-    cybergear_driver_core::CanFrame frame;
+    cybergear_driver_core::CanFrame frame{};
     frame.id = packet_->frameId().getFeedbackId();
     send(frame);
     frame.id = packet_->frameId().getReadParameterId();
