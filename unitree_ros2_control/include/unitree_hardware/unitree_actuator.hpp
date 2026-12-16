@@ -20,8 +20,11 @@ class UnitreeActuator {
     int get_id() const;
 
     bool set_motor_mode(const MotorMode& mode);
+    // kp/kd in joint units, as given by the ros2_control gain interfaces
+    void set_gains(const double& kp, const double& kd);
 
-    bool set_position(const double& pos);
+    // MIT command: kp/kd on pos plus eff (rotor torque) as feedforward
+    bool set_position(const double& pos, const double& eff);
     bool set_velocity(const double& vel);
     bool set_effort(const double& eff);
     bool read(double& pos, double& vel, double& eff);

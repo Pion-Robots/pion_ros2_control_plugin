@@ -71,6 +71,8 @@ class CybergearActuator : public ActuatorInterface {
     static constexpr uint8_t HIF_CURRENT = 3;
     static constexpr uint8_t HIF_KP = 4;
     static constexpr uint8_t HIF_KD = 5;
+    // Second MIT feedforward, summed with HIF_EFFORT (e.g. disturbance on top of gravity compensation)
+    static constexpr uint8_t HIF_EFFORT2 = 6;
 
     std::atomic_bool is_active_ = false;
     std::atomic_bool is_initialized_ = false;
@@ -103,10 +105,14 @@ class CybergearActuator : public ActuatorInterface {
         cybergear_driver_core::CanData data;
         bool fault;
         bool error;
+        // Mode state bits of the feedback frame id: true once the motor reports it is torque-enabled
+        bool running;
         rclcpp::Time stamp;
     };
 
     realtime_tools::RealtimeBuffer<Feedback> rtb_feedback_;
+    // When the enable sequence was last sent, to give the motor time to report run mode
+    rclcpp::Time last_enable_stamp_;
 };
 
 }  // namespace cybergear_control

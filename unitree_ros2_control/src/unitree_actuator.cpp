@@ -1,5 +1,6 @@
 #include "unitree_hardware/unitree_actuator.hpp"
 
+#include <cmath>
 #include <rclcpp/rclcpp.hpp>
 
 namespace unitree_hardware {
@@ -11,8 +12,6 @@ bool UnitreeActuator::init(const std::shared_ptr<SerialPort>& serial_port, const
     // Actuator Parameter
     // TODO : use default value & avoid segmentation fault
     id_ = std::stoi(info.parameters.at("id"));
-    pos_gain_ = std::stod(info.parameters.at("pos_gain")) / (queryGearRatio(motor_type_) * queryGearRatio(motor_type_));
-    vel_gain_ = std::stod(info.parameters.at("vel_gain")) / (queryGearRatio(motor_type_) * queryGearRatio(motor_type_));
 
     temperature_limit_ = std::stod(info.parameters.at("temperature_limit"));
     std::string motor_type_str = info.parameters.at("motor_type");
@@ -29,6 +28,8 @@ bool UnitreeActuator::init(const std::shared_ptr<SerialPort>& serial_port, const
     } else if (motor_type_str == "GO-M8010-6") {
         motor_type_ = MotorType::GO_M8010_6;
     }
+
+    set_gains(std::stod(info.parameters.at("pos_gain")), std::stod(info.parameters.at("vel_gain")));
 
     // add sleep to ensure the motor is ready
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -61,12 +62,18 @@ bool UnitreeActuator::init(const std::shared_ptr<SerialPort>& serial_port, const
 
 int UnitreeActuator::get_id() const { return id_; }
 
+void UnitreeActuator::set_gains(const double& kp, const double& kd) {
+    const double gear_ratio = queryGearRatio(motor_type_);
+    pos_gain_ = kp / (gear_ratio * gear_ratio);
+    vel_gain_ = kd / (gear_ratio * gear_ratio);
+}
+
 bool UnitreeActuator::set_motor_mode(const MotorMode& mode) {
     motor_cmd_.mode = queryMotorMode(motor_type_, mode);
     return true;
 }
 
-bool UnitreeActuator::set_position(const double& pos_cmd) {
+bool UnitreeActuator::set_position(const double& pos_cmd, const double& eff_cmd) {
     // Update latest state
     if (!serial_port_->sendRecv(&motor_cmd_, &motor_data_)) {
         return false;
@@ -83,16 +90,21 @@ bool UnitreeActuator::set_position(const double& pos_cmd) {
     //   }
     // }
 
+    // Effort feedforward (gravity compensation, disturbance), like the MIT
+    // tau_ff of the Cybergear joints
+    double out_eff_cmd = std::isfinite(eff_cmd) ? eff_cmd : 0.;
+
     // Temperature Limit
     if (motor_data_.temp > temperature_limit_) {
         pos_gain_ = pos_gain_ * 0.0;
+        out_eff_cmd = 0.;
     }
 
     motor_cmd_.kp = pos_gain_;
     motor_cmd_.kd = vel_gain_;
     motor_cmd_.q = (pos_cmd + offset_) * queryGearRatio(motor_type_);
     motor_cmd_.dq = 0.0;
-    motor_cmd_.tau = 0.0;
+    motor_cmd_.tau = out_eff_cmd;
     return serial_port_->sendRecv(&motor_cmd_, &motor_data_);
 }
 

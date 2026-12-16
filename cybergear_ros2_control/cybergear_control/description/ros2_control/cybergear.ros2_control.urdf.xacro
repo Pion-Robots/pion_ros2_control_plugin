@@ -12,7 +12,7 @@
             <param name="primary_id">0</param>
             <param name="kp">${kp}</param>
             <param name="kd">${kd}</param>
-            <param name="calibrate_on_activate">false</param>
+            <param name="calibrate_on_activate">true</param>
         </hardware>
         <joint name="${joint_name}">
             <command_interface name="position"/>
@@ -20,6 +20,8 @@
             <command_interface name="effort"/>
             <command_interface name="kp"/>
             <command_interface name="kd"/>
+            <!-- Second feedforward, summed with effort by the driver -->
+            <command_interface name="effort2"/>
             <state_interface name="position"/>
             <state_interface name="velocity"/>
             <state_interface name="effort"/>
